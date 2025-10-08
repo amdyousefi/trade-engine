@@ -27,33 +27,46 @@ public class RamzinexTokenProvider {
   }
 
   public String token(String exchangeName, String accountLabel) {
-    String key = (exchangeName + ":" + accountLabel).toLowerCase(Locale.ROOT);
-    Cached e = cache.get(key);
+    String key = cacheKey(exchangeName, accountLabel);
     long now = Instant.now().getEpochSecond();
-    if (e != null && e.exp - 30 > now) return e.token;
-
-    synchronized (cache.computeIfAbsent(key, k -> new Cached(null, 0))) {
-      e = cache.get(key);
-      if (e != null && e.exp - 30 > now) return e.token;
-
-      Exchange ex = directory.requireExchange(exchangeName);
-      ExchangeAccount acc = directory.requireAccount(exchangeName, accountLabel);
-      RestClient openRestClient = factory.buildPublic(ex.getPrivateApiUrl());
-
-      Map<?, ?> response =
-          openRestClient
-              .post()
-              .uri(PATH_GET_TOKEN)
-              .contentType(MediaType.APPLICATION_JSON)
-              .body(Map.of("api_key", acc.getApiKey(), "secret", acc.getSecretKey()))
-              .retrieve()
-              .body(Map.class);
-
-      String token = extractToken(response);
-      long exp = decodeExp(token);
-      cache.put(key, new Cached(token, exp));
-      return token;
+    Cached cached = cache.get(key);
+    if (isValid(cached, now)) {
+      return cached.token;
     }
+
+    Cached refreshed =
+        cache.compute(
+            key,
+            (k, existing) -> {
+              if (isValid(existing, Instant.now().getEpochSecond())) {
+                return existing;
+              }
+              return fetchToken(exchangeName, accountLabel);
+            });
+
+    if (refreshed == null || refreshed.token == null) {
+      throw new IllegalStateException("Failed to acquire Ramzinex token for " + key);
+    }
+    return refreshed.token;
+  }
+
+  private Cached fetchToken(String exchangeName, String accountLabel) {
+    Exchange exchange = directory.requireExchange(exchangeName);
+    ExchangeAccount account = directory.requireAccount(exchangeName, accountLabel);
+    RestClient openRestClient = factory.buildPublic(exchange.getPrivateApiUrl());
+
+    Map<?, ?> response =
+        openRestClient
+            .post()
+            .uri(PATH_GET_TOKEN)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(Map.of("api_key", account.getApiKey(), "secret", account.getSecretKey()))
+            .retrieve()
+            .body(Map.class);
+
+    String token = extractToken(response);
+    long exp = decodeExp(token);
+    return new Cached(token, exp);
   }
 
   private static String extractToken(Map<?, ?> resp) {
@@ -80,6 +93,14 @@ public class RamzinexTokenProvider {
     } catch (Exception ex) {
       return Instant.now().plusSeconds(600).getEpochSecond();
     }
+  }
+
+  private static boolean isValid(Cached cached, long now) {
+    return cached != null && cached.token != null && cached.exp - 30 > now;
+  }
+
+  private static String cacheKey(String exchangeName, String accountLabel) {
+    return (exchangeName + ":" + accountLabel).toLowerCase(Locale.ROOT);
   }
 
   private static final class Cached {
